@@ -256,80 +256,13 @@ private final class AccountWebViewController: UIViewController,
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let navigation, navigation === activeNavigation else { return }
 
+        revealAccountPage()
+
         if let currentURL = webView.url,
            AccountPageMessageHandler.hasSameOrigin(currentURL, as: pageURL) {
             bridge.publishPermissionState(webView: webView)
         }
 
-        guard !coverView.isHidden else { return }
-
-        let waitForFirstScreen = """
-        const root = document.documentElement;
-        const attribute = "data-beeaoe-ready";
-
-        return await new Promise(resolve => {
-            let finished = false;
-            let framePending = false;
-
-            function finish(ready) {
-                if (finished) return;
-                finished = true;
-                observer.disconnect();
-                clearTimeout(timeout);
-                resolve(ready);
-            }
-
-            function checkReadiness() {
-                if (finished || framePending) return;
-                if (root.getAttribute(attribute) !== "true") return;
-
-                framePending = true;
-                requestAnimationFrame(() => {
-                    requestAnimationFrame(() => {
-                        framePending = false;
-                        if (root.getAttribute(attribute) === "true") {
-                            finish(true);
-                        }
-                    });
-                });
-            }
-
-            const observer = new MutationObserver(checkReadiness);
-            const timeout = setTimeout(() => finish(false), 30000);
-
-            observer.observe(root, {
-                attributes: true,
-                attributeFilter: [attribute]
-            });
-
-            checkReadiness();
-        });
-        """
-
-        webView.callAsyncJavaScript(
-            waitForFirstScreen,
-            arguments: [:],
-            in: nil,
-            in: .defaultClient
-        ) { [weak self] result in
-            guard let self, navigation === self.activeNavigation else { return }
-
-            switch result {
-            case .success(let value):
-                if (value as? Bool) == true {
-                    self.revealAccountPage()
-                } else {
-                    self.showPageError(
-                        "The page took too long to display. Please try again."
-                    )
-                }
-
-            case .failure:
-                self.showPageError(
-                    "The page could not finish displaying. Please try again."
-                )
-            }
-        }
     }
 
     func webView(
@@ -406,3 +339,4 @@ private final class AccountPageMessageHandler: NSObject, WKScriptMessageHandler 
         bridge?.receive(message)
     }
 }
+
