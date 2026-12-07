@@ -21,8 +21,10 @@ public enum ApplicationEntryFlow {
 
         guard let url = URL(string: address),
               url.scheme?.lowercased() == "https",
-              let host = url.host, !host.isEmpty,
-              url.user == nil, url.password == nil else {
+              let host = url.host,
+              !host.isEmpty,
+              url.user == nil,
+              url.password == nil else {
             return settings.makeLoginViewController()
         }
 
@@ -36,9 +38,8 @@ public enum ApplicationEntryFlow {
 @MainActor
 private final class LaunchRoutingViewController: UIViewController {
     override func loadView() {
-        let imageView = UIImageView(
-            image: RuntimeConfigurationCenter.requireSettings().launchImage
-        )
+        let settings = RuntimeConfigurationCenter.requireSettings()
+        let imageView = UIImageView(image: settings.launchImage)
         imageView.backgroundColor = .systemBackground
         imageView.contentMode = .scaleAspectFill
         imageView.clipsToBounds = true
@@ -63,13 +64,14 @@ private final class AccountWebViewController: UIViewController,
                                               WKNavigationDelegate,
                                               UIScrollViewDelegate {
     private let pageURL: URL
+    private let webView: WKWebView
+    private let bridge: WebScriptMessageBridge
     private let coverView: UIImageView
+
     private let statusPanel = UIStackView()
     private let statusLabel = UILabel()
     private let spinner = UIActivityIndicatorView(style: .medium)
     private let retryButton = UIButton(type: .system)
-    private let webView: WKWebView
-    private let bridge: WebScriptMessageBridge
 
     private var activeNavigation: WKNavigation?
 
@@ -88,7 +90,7 @@ private final class AccountWebViewController: UIViewController,
         super.init(nibName: nil, bundle: nil)
 
         let handler = AccountPageMessageHandler(pageURL: pageURL, bridge: bridge)
-        configuration.userContentController.add(
+        webView.configuration.userContentController.add(
             handler,
             name: WebScriptMessageBridge.messageHandlerName
         )
@@ -118,6 +120,7 @@ private final class AccountWebViewController: UIViewController,
         for layer in [webView as UIView, coverView as UIView] {
             layer.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(layer)
+
             NSLayoutConstraint.activate([
                 layer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
                 layer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
@@ -131,6 +134,10 @@ private final class AccountWebViewController: UIViewController,
     }
 
     private func configureStatusPanel() {
+        spinner.hidesWhenStopped = true
+        spinner.isAccessibilityElement = true
+        spinner.accessibilityLabel = "Loading"
+
         statusLabel.textAlignment = .center
         statusLabel.numberOfLines = 0
         statusLabel.font = .preferredFont(forTextStyle: .callout)
@@ -149,14 +156,17 @@ private final class AccountWebViewController: UIViewController,
         statusPanel.spacing = 10
         statusPanel.isLayoutMarginsRelativeArrangement = true
         statusPanel.directionalLayoutMargins = .init(
-            top: 12, leading: 18, bottom: 12, trailing: 18
+            top: 12,
+            leading: 18,
+            bottom: 12,
+            trailing: 18
         )
         statusPanel.backgroundColor = .secondarySystemBackground
         statusPanel.layer.cornerRadius = 12
 
-        [spinner, statusLabel, retryButton].forEach {
-            statusPanel.addArrangedSubview($0)
-        }
+        statusPanel.addArrangedSubview(spinner)
+        statusPanel.addArrangedSubview(statusLabel)
+        statusPanel.addArrangedSubview(retryButton)
 
         statusPanel.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(statusPanel)
@@ -182,15 +192,19 @@ private final class AccountWebViewController: UIViewController,
     @objc private func loadAccountPage() {
         coverView.isHidden = false
         statusPanel.isHidden = false
+
+        statusLabel.text = nil
+        statusLabel.isHidden = true
         retryButton.isHidden = true
-        statusLabel.text = "Loading page…"
         spinner.startAnimating()
+
         webView.accessibilityElementsHidden = true
 
         var request = URLRequest(url: pageURL)
         request.timeoutInterval = 30
 
         activeNavigation = webView.load(request)
+
         if activeNavigation == nil {
             showPageError("The page could not be opened.")
         }
@@ -200,10 +214,20 @@ private final class AccountWebViewController: UIViewController,
         activeNavigation = nil
         coverView.isHidden = false
         statusPanel.isHidden = false
+
         spinner.stopAnimating()
         statusLabel.text = message
+        statusLabel.isHidden = false
         retryButton.isHidden = false
+
         webView.accessibilityElementsHidden = true
+    }
+
+    private func revealAccountPage() {
+        spinner.stopAnimating()
+        statusPanel.isHidden = true
+        coverView.isHidden = true
+        webView.accessibilityElementsHidden = false
     }
 
     func webView(
@@ -232,14 +256,79 @@ private final class AccountWebViewController: UIViewController,
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         guard let navigation, navigation === activeNavigation else { return }
 
-        spinner.stopAnimating()
-        statusPanel.isHidden = true
-        coverView.isHidden = true
-        webView.accessibilityElementsHidden = false
-
         if let currentURL = webView.url,
            AccountPageMessageHandler.hasSameOrigin(currentURL, as: pageURL) {
             bridge.publishPermissionState(webView: webView)
+        }
+
+        guard !coverView.isHidden else { return }
+
+        let waitForFirstScreen = """
+        const root = document.documentElement;
+        const attribute = "data-beeaoe-ready";
+
+        return await new Promise(resolve => {
+            let finished = false;
+            let framePending = false;
+
+            function finish(ready) {
+                if (finished) return;
+                finished = true;
+                observer.disconnect();
+                clearTimeout(timeout);
+                resolve(ready);
+            }
+
+            function checkReadiness() {
+                if (finished || framePending) return;
+                if (root.getAttribute(attribute) !== "true") return;
+
+                framePending = true;
+                requestAnimationFrame(() => {
+                    requestAnimationFrame(() => {
+                        framePending = false;
+                        if (root.getAttribute(attribute) === "true") {
+                            finish(true);
+                        }
+                    });
+                });
+            }
+
+            const observer = new MutationObserver(checkReadiness);
+            const timeout = setTimeout(() => finish(false), 30000);
+
+            observer.observe(root, {
+                attributes: true,
+                attributeFilter: [attribute]
+            });
+
+            checkReadiness();
+        });
+        """
+
+        webView.callAsyncJavaScript(
+            waitForFirstScreen,
+            arguments: [:],
+            in: nil,
+            contentWorld: .defaultClient
+        ) { [weak self] result in
+            guard let self, navigation === self.activeNavigation else { return }
+
+            switch result {
+            case .success(let value):
+                if (value as? Bool) == true {
+                    self.revealAccountPage()
+                } else {
+                    self.showPageError(
+                        "The page took too long to display. Please try again."
+                    )
+                }
+
+            case .failure:
+                self.showPageError(
+                    "The page could not finish displaying. Please try again."
+                )
+            }
         }
     }
 
@@ -259,12 +348,18 @@ private final class AccountWebViewController: UIViewController,
         handleNavigationFailure(navigation, error: error)
     }
 
-    private func handleNavigationFailure(_ navigation: WKNavigation?, error: Error) {
+    private func handleNavigationFailure(
+        _ navigation: WKNavigation?,
+        error: Error
+    ) {
         guard let navigation, navigation === activeNavigation else { return }
+
         let failure = error as NSError
-        if failure.domain == NSURLErrorDomain && failure.code == NSURLErrorCancelled {
+        if failure.domain == NSURLErrorDomain,
+           failure.code == NSURLErrorCancelled {
             return
         }
+
         showPageError(failure.localizedDescription)
     }
 
@@ -301,6 +396,7 @@ private final class AccountPageMessageHandler: NSObject, WKScriptMessageHandler 
         didReceive message: WKScriptMessage
     ) {
         let origin = message.frameInfo.securityOrigin
+
         guard message.frameInfo.isMainFrame,
               origin.protocol.lowercased() == "https",
               origin.host.lowercased() == pageURL.host?.lowercased(),
