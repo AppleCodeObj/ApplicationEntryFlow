@@ -310,7 +310,7 @@ private final class AccountWebViewController: UIViewController,
             waitForFirstScreen,
             arguments: [:],
             in: nil,
-            contentWorld: .defaultClient
+            in: .defaultClient
         ) { [weak self] result in
             guard let self, navigation === self.activeNavigation else { return }
 
